@@ -1,0 +1,99 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+
+jobs:
+  ci:
+    name: Integración Continua (CI)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: 'maven'
+
+      - name: Ejecutar Pruebas Unitarias (Mockito)
+        run: |
+          cd backend
+          chmod +x mvnw
+          ./mvnw clean test
+
+      - name: Preparar variables de entorno para Docker Compose
+        run: |
+          cd backend
+          cp .env.example .env
+
+      - name: Levantar contenedores temporalmente
+        run: |
+          cd backend
+          docker compose up -d --build
+
+      - name: Smoke Test (Prueba de humo)
+        run: |
+          echo "Esperando a que la API se inicie..."
+          for i in {1..30}; do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:4000/api/auth/login || true)
+            # Como /api/auth/login espera POST y le mandamos GET (o si mandamos POST incorrecto), 
+            # puede retornar 405 (Method Not Allowed) o 400 (Bad Request).
+            # Cualquier respuesta HTTP estructurada del servidor indica que está arriba.
+            if [ "$STATUS" = "405" ] || [ "$STATUS" = "400" ] || [ "$STATUS" = "200" ]; then
+              echo "¡La API está activa y respondiendo! Código de estado: $STATUS"
+              exit 0
+            fi
+            echo "Aún esperando... (intento $i)"
+            sleep 3
+          done
+          echo "Error: La API no respondió a tiempo."
+          docker compose -f backend/docker-compose.yml logs
+          exit 1
+
+      - name: Apagar contenedores
+        if: always()
+        run: |
+          cd backend
+          docker compose down
+
+  cd:
+    name: Despliegue Continuo (CD)
+    needs: ci
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Iniciar sesión en Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Construir y empujar imagen a Docker Hub
+        uses: docker/build-push-action@v5
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          push: true
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/pnc-labo5-backend:latest
+            ${{ secrets.DOCKERHUB_USERNAME }}/pnc-labo5-backend:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
